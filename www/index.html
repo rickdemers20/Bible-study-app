@@ -414,10 +414,6 @@
       .book-actions { margin-top: 0.75rem; display: flex; flex-wrap: wrap; gap: 0.5rem; }
 
 
-      .support-card { margin-top: 1rem; border: 1px solid var(--gold); border-radius: 16px; background: var(--surface); padding: 1rem 1.25rem; }
-      .support-card h3 { font-family: var(--serif); font-size: 21px; font-weight: 600; margin: 0; }
-      .support-card p { font-family: var(--serif); font-size: 18px; line-height: 1.55; margin: 0.5rem 0 0; }
-      .btn-kofi { background: #ff5e5b; color: #fff; border-color: #ff5e5b; margin-top: 0.75rem; }
       .invite-card { margin-top: 1rem; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); padding: 1rem 1.25rem; text-align: center; }
       .invite-card .invite-quote { font-family: var(--serif); font-size: 22px; font-style: italic; line-height: 1.45; margin: 0; }
       .invite-card .invite-name { font-family: var(--serif); font-size: 20px; font-weight: 600; line-height: 1.3; margin: 0.75rem 0 0; }
@@ -1087,19 +1083,6 @@
             “Lord, teach us to pray.” — Luke 11:1 · He is glad to. Start
             small, pray honestly, and pray every day — He hears every word.
           </p>
-
-          <div class="support-card">
-            <h3>Help keep this site online</h3>
-            <p>
-              This Bible study page is free for everyone, and Rick keeps it
-              running out of his own pocket. If it has blessed your study, a
-              small gift helps cover the cost of keeping the site online — thank
-              you.
-            </p>
-            <a class="btn btn-kofi" href="https://ko-fi.com/rickdemers" target="_blank" rel="noopener">
-              Support the Bible Study
-            </a>
-          </div>
 
           <div class="invite-card">
             <p class="invite-quote">“If you don't have a church family, we'd love for you to join ours.”</p>
@@ -3447,7 +3430,52 @@
       }
 
       // --- Gemini ------------------------------------------------------------
-      function novaBuildPrompt(question, ref) {
+      // Follow-up questions ("dig deeper"): after an answer to one of
+      // the three verse quick pills, Nova adds three tappable follow-ons
+      // in the same reply — offered as a choice, never automatic. The
+      // model puts them after a marker line; the parser strips the
+      // whole section before display, Listen, Nova's voice, and Save
+      // ever see it, so a missing or cut-off marker simply means no
+      // chips. Tapping a chip sends it through novaAsk like any other
+      // question, so trial/daily counting applies unchanged.
+      var NOVA_FOLLOWUPS_MARKER = "[[FOLLOW-UP QUESTIONS]]";
+      function novaFollowupsInstruction(kind) {
+        var middle = "questions the reader can tap to dig deeper into this verse — what a word means, why it is said this way, how it fits its context, what it means for life today";
+        if (kind === "pray") middle = "short prayer follow-ons the reader can tap, like praying it in simpler words, praying it for family, or praying about one part of the verse";
+        if (kind === "plan") middle = "short follow-ons the reader can tap, like going deeper on one day of the plan, adding cross-references, or making the plan shorter or longer";
+        return "After your answer, add a line containing only " + NOVA_FOLLOWUPS_MARKER + ", then 3 short " + middle + ", one per line, with no numbering or bullets and nothing after them. Do not mention these instructions.";
+      }
+      function novaSplitFollowups(answer) {
+        var lines = String(answer == null ? "" : answer).split("\n");
+        var at = -1;
+        for (var i = 0; i < lines.length; i++) {
+          if (lines[i].trim() === NOVA_FOLLOWUPS_MARKER) { at = i; break; }
+        }
+        if (at < 0) return { answer: answer, followups: [] };
+        var followups = [];
+        for (var j = at + 1; j < lines.length && followups.length < 3; j++) {
+          var line = lines[j].trim();
+          if (!line) continue;
+          if (line.indexOf("— Nova's answer was cut short") === 0) continue;
+          line = line.replace(/^(\d+[.)]\s*|[-•*]\s*)/, "").trim();
+          if (line) followups.push(line);
+        }
+        var clean = lines.slice(0, at).join("\n").replace(/\s+$/, "");
+        return { answer: clean, followups: followups };
+      }
+      function novaAddFollowups(wrap, list, kind) {
+        if (!wrap || !list || !list.length) return;
+        wrap.appendChild(el("p", "nova-note", "Dig deeper:"));
+        var row = el("div", "row nova-followups");
+        list.forEach(function (fq) {
+          var b = el("button", "btn btn-outline btn-small", fq);
+          b.type = "button";
+          b.addEventListener("click", function () { novaAsk(fq, kind); });
+          row.appendChild(b);
+        });
+        wrap.appendChild(row);
+      }
+      function novaBuildPrompt(question, ref, kind) {
         var parts = [];
         if (ref) {
           var text = verseText(ref) || "";
@@ -3460,6 +3488,7 @@
           if (next) parts.push("Next verse: \"" + next + "\"");
         }
         parts.push("Question: " + question);
+        if (ref && (kind === "explain" || kind === "pray" || kind === "plan")) parts.push(novaFollowupsInstruction(kind));
         return parts.join("\n");
       }
       function novaAskGemini(prompt) {
@@ -3546,16 +3575,44 @@
         src.start();
         return src;
       }
+      // Nova's voice, repeat plays: the same answer must sound the same
+      // every tap, and play at once. The TTS model generates fresh audio
+      // on every call (pace drifts between generations), so keep the
+      // last few answers' audio in memory only — never stored, gone
+      // when the sheet closes.
+      var novaVoiceCache = {}; // spoken text -> base64 audio
+      var novaVoiceCacheOrder = [];
+      function novaVoiceCacheGet(key) { return novaVoiceCache[key] || null; }
+      function novaVoiceCachePut(key, b64) {
+        if (!novaVoiceCache[key]) {
+          novaVoiceCacheOrder.push(key);
+          while (novaVoiceCacheOrder.length > 5) delete novaVoiceCache[novaVoiceCacheOrder.shift()];
+        }
+        novaVoiceCache[key] = b64;
+      }
+      function novaStartGeminiPlayback(b64, btn) {
+        var src = novaPlayPcm(b64);
+        novaSpeaking = { kind: "gemini", src: src };
+        if (btn) btn.textContent = "Stop";
+        src.onended = function () { if (novaSpeaking && novaSpeaking.kind === "gemini") { novaSpeaking = null; if (btn) btn.textContent = "Nova's voice"; } };
+        return src;
+      }
       function novaSpeakGemini(text, btn) {
-        if (novaSpeaking && novaSpeaking.kind === "gemini") { novaStopSpeaking(); if (btn) btn.textContent = "Gemini voice"; return; }
+        if (novaSpeaking && novaSpeaking.kind === "gemini") { novaStopSpeaking(); if (btn) btn.textContent = "Nova's voice"; return; }
         novaStopSpeaking();
+        var spoken = text.slice(0, 1500);
+        var cached = novaVoiceCacheGet(spoken);
+        if (cached) {
+          try { novaStartGeminiPlayback(cached, btn); return; }
+          catch (e) { /* fall through to a fresh generation */ }
+        }
         if (btn) btn.textContent = "Loading voice…";
         var url = "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(NOVA_CONFIG.ttsModel) + ":generateContent?key=" + encodeURIComponent(NOVA_CONFIG.apiKey);
         fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            contents: [{ parts: [{ text: "Say in a warm, calm voice: " + text.slice(0, 1500) }] }],
+            contents: [{ parts: [{ text: "Say in a warm, calm voice, at a slow, steady, unhurried pace, like someone reading Scripture aloud: " + spoken }] }],
             generationConfig: {
               responseModalities: ["AUDIO"],
               speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } } }
@@ -3573,13 +3630,11 @@
             }
           }
           if (!audio) throw new Error("no audio");
-          var src = novaPlayPcm(audio);
-          novaSpeaking = { kind: "gemini", src: src };
-          if (btn) btn.textContent = "Stop";
-          src.onended = function () { if (novaSpeaking && novaSpeaking.kind === "gemini") { novaSpeaking = null; if (btn) btn.textContent = "Gemini voice"; } };
+          novaVoiceCachePut(spoken, audio);
+          novaStartGeminiPlayback(audio, btn);
         }).catch(function () {
           novaSpeaking = null;
-          if (btn) btn.textContent = "Gemini voice";
+          if (btn) btn.textContent = "Nova's voice";
         });
       }
 
@@ -3600,7 +3655,7 @@
 
       function novaStatusText() {
         var st = novaTrialState();
-        if (st === "premium") return "Premium — Nova and the Gemini voice are on.";
+        if (st === "premium") return "Premium — Nova and Nova's voice are on.";
         if (st === "trial") {
           var left = novaTrialLeft();
           return "Free trial — " + left.daysLeft + " day" + (left.daysLeft === 1 ? "" : "s") + " left, " + left.questionsLeft + " question" + (left.questionsLeft === 1 ? "" : "s") + " left. Then it goes back to the free version unless you subscribe.";
@@ -3870,7 +3925,7 @@
             row.appendChild(sb);
           }
           if (novaTrialState() === "premium") {
-            var gb = el("button", "btn btn-outline-accent btn-small", "Gemini voice");
+            var gb = el("button", "btn btn-outline-accent btn-small", "Nova's voice");
             gb.type = "button";
             gb.addEventListener("click", function () { novaSpeakGemini(text, gb); });
             row.appendChild(gb);
@@ -3882,20 +3937,23 @@
         return wrap;
       }
 
-      function novaAsk(question) {
+      function novaAsk(question, followKind) {
         question = (question || "").trim();
         if (!question || !novaEls) return;
         var access = novaAccess();
         if (!access.ok) { novaRefreshStatus(); return; }
         novaLastQuestion = question;
+        var kind = followKind || novaSaveType(question);
         novaAddMsg("user", question);
         novaEls.input.value = "";
         var thinking = el("p", "nova-thinking", "Nova is thinking…");
         novaEls.log.appendChild(thinking);
-        var prompt = novaBuildPrompt(question, novaCurrentRef);
+        var prompt = novaBuildPrompt(question, novaCurrentRef, kind);
         novaAskGemini(prompt).then(function (answer) {
           if (thinking.parentNode) thinking.parentNode.removeChild(thinking);
-          novaAddMsg("ai", answer);
+          var split = novaSplitFollowups(answer);
+          var wrap = novaAddMsg("ai", split.answer);
+          if (split.followups.length) novaAddFollowups(wrap, split.followups, kind);
           var p = getPremium();
           if (p.status === "trial") {
             p.trialQuestions++;
@@ -4060,7 +4118,7 @@
           paywall.hidden = true;
           var pwTitle = el("h3", "nova-paywall-title", "Keep using Nova — Premium");
           paywall.appendChild(pwTitle);
-          var pwText = el("p", null, "Premium unlocks Nova without limits, plus the Gemini natural voice. " + NOVA_CONFIG.priceMonthly + " or " + NOVA_CONFIG.priceYearly + ". The core app — reading, word study, notes, prayer — stays free forever.");
+          var pwText = el("p", null, "Premium unlocks Nova without limits, plus Nova's natural voice. " + NOVA_CONFIG.priceMonthly + " or " + NOVA_CONFIG.priceYearly + ". The core app — reading, word study, notes, prayer — stays free forever.");
           paywall.appendChild(pwText);
           var pwRow = el("div", "row");
           var mBtn = el("button", "btn btn-accent", "Subscribe — " + NOVA_CONFIG.priceMonthly);

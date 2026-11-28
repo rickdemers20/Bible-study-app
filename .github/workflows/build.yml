@@ -139,6 +139,63 @@ jobs:
         run: sudo xcode-select -s /Applications/Xcode_26.3.app
       - name: Install dependencies
         run: npm ci
+      # 2.3.10 (Nov 28, 2026): the iOS binary must not contain Android /
+      # Google Play references (user-visible strings, the Play Store share
+      # URL, and code comments). Strip them from www/index.html in the
+      # runner checkout ONLY, before `cap sync` copies it into the iOS
+      # project. Repo source — and the Android job — keep the shared
+      # wording untouched. Fails if any expected reference survives, so a
+      # future source change cannot silently reintroduce one. The
+      # cordova purchase plugin library keeps its internal platform
+      # identifiers; removing those would break In-App Purchase.
+      - name: Strip Android references (iOS only)
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib, sys
+          p = pathlib.Path('www/index.html')
+          s = p.read_text()
+          reps = [
+              ('in the App Store / Google Play', 'in the App Store'),
+              ('in the App Store and Google Play', 'in the App Store'),
+              (' (Apple Offer Code / Google Play promo code)', ' (Apple Offer Code)'),
+              ("Android's WebView", "the other platform's WebView"),
+              ('(the app on Android phones)', '(the app on the other platform)'),
+              ('restrict the key to this app (Android / iOS app restriction,',
+               'restrict the key to this app (iOS app restriction,'),
+              ('must exist in App Store Connect and Google Play',
+               'must exist in App Store Connect'),
+          ]
+          for old, new in reps:
+              if old not in s:
+                  print(f'STRIP MISS: {old[:60]!r}')
+                  sys.exit(1)
+              s = s.replace(old, new)
+          old_block = '''
+                  btn.addEventListener("click", function () {
+                    var isAndroid = false;
+                    try {
+                      if (window.Capacitor && typeof window.Capacitor.getPlatform === "function") {
+                        isAndroid = window.Capacitor.getPlatform() === "android";
+                      }
+                    } catch (err) {}
+                    var url = isAndroid
+                      ? "https://play.google.com/store/apps/details?id=com.rickdemers.biblestudy"
+                      : "https://apps.apple.com/us/app/id6832567216";'''
+          new_block = '''
+                  btn.addEventListener("click", function () {
+                    var url = "https://apps.apple.com/us/app/id6832567216";'''
+          if old_block not in s:
+              print('STRIP MISS: share-link block')
+              sys.exit(1)
+          s = s.replace(old_block, new_block)
+          p.write_text(s)
+          print('Android references stripped for iOS build')
+          PYEOF
+          if grep -qi 'android\|google play\|play\.google' www/index.html; then
+            echo 'ERROR: Android references remain in www/index.html'
+            grep -in 'android\|google play\|play\.google' www/index.html | head
+            exit 1
+          fi
       - name: Sync Capacitor
         run: npx cap sync ios
       # Guard: fail the build if the key placeholder survived into the
