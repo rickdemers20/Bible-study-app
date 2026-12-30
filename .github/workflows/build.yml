@@ -98,6 +98,10 @@ jobs:
           path: android/app/build/outputs/bundle/release/app-release.aab
 
   ios:
+    # Android-only pushes (commit message contains [android-only]) skip
+    # iOS so a Google Play update does not re-upload a TestFlight build
+    # while Apple case 103020876695 is open.
+    if: "!contains(github.event.head_commit.message, '[android-only]')"
     name: iOS build (unsigned, or signed .ipa when secrets are set)
     # NOTE (Nov 20, 2026): macos-latest (arm64) runners were capacity-starved —
     # the job sat queued ~15 min twice and GitHub cancelled it ("not acquired
